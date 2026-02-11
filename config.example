@@ -1,0 +1,21 @@
+# zk-digest configuration
+# Place this file at any of:
+#   .zk/zk-digest.toml        (per-notebook, recommended)
+#   ~/.config/zk-digest/config.toml  (global)
+#   ./zk-digest.toml           (current directory)
+# Or set ZK_DIGEST_CONFIG=/path/to/config.toml
+
+# Path to your zk notebook root
+notebook_dir = "."
+
+# --- LLM settings ---
+ollama_url = "http://localhost:11434"
+model = "llama3.1:8b"      # adjust to what you have pulled
+temperature = 0.4           # lower = more focused, higher = more creative
+num_ctx = 8192              # context window; increase if your notes are long
+
+# --- Digest settings ---
+digest_dir = "digests"      # subdirectory/group for digest notes
+daily_tag = "digest/daily"
+weekly_tag = "digest/weekly"
+context_days = 3            # how many prior days to include for daily context

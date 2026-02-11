@@ -1,0 +1,10 @@
+# Ollama binary and models (users download these during setup)
+ollama-local/
+ollama-models/
+ollama-linux-amd64.tar.zst
+
+# Duplicate config created during install
+config.example.toml
+
+# Ollama install script
+install-ollama.sh

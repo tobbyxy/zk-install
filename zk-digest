@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""
+zk-digest: An agent that reads your daily zk lab notes and produces
+daily/weekly digests with cross-note connections and task suggestions.
+
+Usage:
+    zk-digest daily [--date YYYY-MM-DD]
+    zk-digest weekly [--week-ending YYYY-MM-DD]
+    zk-digest --help
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import tomllib  # Python 3.11+; use tomli for older versions
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "notebook_dir": ".",
+    "ollama_url": "http://localhost:11434",
+    "model": "llama3.1:8b",
+    "digest_dir": "digests",
+    "daily_tag": "digest/daily",
+    "weekly_tag": "digest/weekly",
+    "context_days": 3,  # how many prior days to include for daily context
+    "temperature": 0.4,
+    "num_ctx": 8192,
+}
+
+
+def load_config():
+    """Load config from multiple locations, merging with defaults."""
+    config = dict(DEFAULT_CONFIG)
+
+    search_paths = [
+        Path.home() / ".config" / "zk-digest" / "config.toml",
+        Path(".zk") / "zk-digest.toml",
+        Path("zk-digest.toml"),
+    ]
+
+    # Also check ZK_DIGEST_CONFIG env var
+    env_path = os.environ.get("ZK_DIGEST_CONFIG")
+    if env_path:
+        search_paths.insert(0, Path(env_path))
+
+    for p in search_paths:
+        if p.exists():
+            with open(p, "rb") as f:
+                file_config = tomllib.load(f)
+                config.update(file_config)
+            break
+
+    # Env var overrides
+    if os.environ.get("ZK_NOTEBOOK_DIR"):
+        config["notebook_dir"] = os.environ["ZK_NOTEBOOK_DIR"]
+    if os.environ.get("OLLAMA_MODEL"):
+        config["model"] = os.environ["OLLAMA_MODEL"]
+    if os.environ.get("OLLAMA_URL"):
+        config["ollama_url"] = os.environ["OLLAMA_URL"]
+
+    return config
+
+
+# ---------------------------------------------------------------------------
+# zk interaction
+# ---------------------------------------------------------------------------
+
+def zk_list_notes(notebook_dir, created_after, created_before, extra_args=None):
+    """Use `zk list` to find notes in a date range. Returns list of paths."""
+    cmd = [
+        "zk", "list",
+        "--quiet",
+        "--format", "{{path}}",
+        "--created-after", created_after,
+        "--created-before", created_before,
+        "--notebook-dir", notebook_dir,
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except FileNotFoundError:
+        print("Error: `zk` command not found. Is zk installed and in PATH?", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        # zk returns non-zero if no notes found — that's okay
+        if "no match found" in e.stderr.lower() or e.returncode == 1:
+            return []
+        print(f"Error running zk list: {e.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+    paths = [p.strip() for p in result.stdout.strip().splitlines() if p.strip()]
+    return paths
+
+
+def zk_read_note(notebook_dir, path):
+    """Read a note's raw content. Returns (title, body, raw_content)."""
+    full_path = Path(notebook_dir) / path
+    if not full_path.exists():
+        return None, None, None
+
+    raw = full_path.read_text(encoding="utf-8")
+
+    # Parse YAML front matter if present
+    title = path
+    body = raw
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) >= 3:
+            front_matter = parts[1]
+            body = parts[2].strip()
+            for line in front_matter.splitlines():
+                if line.strip().startswith("title:"):
+                    title = line.split(":", 1)[1].strip().strip('"').strip("'")
+                    break
+
+    return title, body, raw
+
+
+def zk_list_with_metadata(notebook_dir, created_after, created_before):
+    """Get notes with metadata using zk list --format."""
+    cmd = [
+        "zk", "list",
+        "--format", "{{path}}\t{{title}}\t{{word-count}}\t{{created}}",
+        "--created-after", created_after,
+        "--created-before", created_before,
+        "--notebook-dir", notebook_dir,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return []
+
+    notes = []
+    for line in result.stdout.strip().splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            notes.append({
+                "path": parts[0],
+                "title": parts[1],
+                "word_count": parts[2],
+                "created": parts[3],
+            })
+    return notes
+
+
+def zk_create_note(notebook_dir, title, content, group=None, tags=None, extra=None):
+    """Create a new note via zk new, falling back to direct file write."""
+    cmd = [
+        "zk", "new",
+        "--title", title,
+        "--notebook-dir", notebook_dir,
+        "--print-path",  # print the created path
+    ]
+
+    if group:
+        cmd.extend(["--group", group])
+
+    if extra:
+        for k, v in extra.items():
+            cmd.extend(["--extra", f"{k}={v}"])
+
+    try:
+        result = subprocess.run(
+            cmd,
+            input=content,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        created_path = result.stdout.strip().splitlines()[-1]
+        return created_path
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        # Fallback: write directly
+        return _write_note_directly(notebook_dir, title, content, group, tags)
+
+
+def _write_note_directly(notebook_dir, title, content, group=None, tags=None):
+    """Fallback: write a note file directly if `zk new` fails."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    slug = title.lower().replace(" ", "-").replace("/", "-")
+    filename = f"{today}-{slug}.md"
+
+    if group:
+        dir_path = Path(notebook_dir) / group
+        dir_path.mkdir(parents=True, exist_ok=True)
+        filepath = dir_path / filename
+    else:
+        filepath = Path(notebook_dir) / filename
+
+    tag_str = ""
+    if tags:
+        tag_list = "\n".join(f"  - {t}" for t in tags)
+        tag_str = f"tags:\n{tag_list}"
+
+    front_matter = f"""---
+title: "{title}"
+date: {today}
+{tag_str}
+---
+"""
+    filepath.write_text(front_matter + "\n" + content, encoding="utf-8")
+    return str(filepath)
+
+
+# ---------------------------------------------------------------------------
+# Ollama LLM interaction
+# ---------------------------------------------------------------------------
+
+def llm_generate(config, system_prompt, user_prompt):
+    """Call Ollama's chat API. Returns the response text."""
+    import urllib.request
+    import urllib.error
+
+    url = f"{config['ollama_url']}/api/chat"
+    payload = {
+        "model": config["model"],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "stream": False,
+        "options": {
+            "temperature": config.get("temperature", 0.4),
+            "num_ctx": config.get("num_ctx", 8192),
+        },
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            return result["message"]["content"]
+    except urllib.error.URLError as e:
+        print(f"Error connecting to Ollama at {config['ollama_url']}: {e}", file=sys.stderr)
+        print("Is Ollama running? Start it with: ollama serve", file=sys.stderr)
+        sys.exit(1)
+    except (KeyError, json.JSONDecodeError) as e:
+        print(f"Unexpected response from Ollama: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Prompt construction
+# ---------------------------------------------------------------------------
+
+DAILY_SYSTEM_PROMPT = """\
+You are a research assistant analyzing daily lab notes. Your job is to:
+
+1. **Summarize** the key activities, findings, and observations from today's note.
+2. **Connect** today's work to recent context (prior days' notes provided below).
+   Identify threads, follow-ups, and patterns.
+3. **Suggest** 2-4 concrete, actionable tasks for tomorrow based on what you see.
+   These should be things that logically follow from the work, not generic advice.
+   Flag anything that looks stalled, blocked, or forgotten.
+
+Be direct and specific. Use the author's own terminology. If you reference a prior
+day's note, mention the date so the reader can trace it back.
+
+Format your output as clean markdown suitable for a Zettelkasten note.
+Use ## headings: Summary, Connections, Suggested Tasks.
+Keep it concise — aim for quality over length.\
+"""
+
+WEEKLY_SYSTEM_PROMPT = """\
+You are a research assistant producing a weekly digest of lab notes. Your job is to:
+
+1. **Themes**: Identify the major threads of work this week. What was the person
+   focused on? Were there shifts in focus?
+2. **Progress**: What moved forward? What's stalled or blocked?
+3. **Connections**: Find non-obvious links between different days' work.
+   Surface patterns the author might not have noticed.
+4. **Open loops**: What was started but not finished? What questions were raised
+   but not answered?
+5. **Suggested tasks**: Propose 3-6 concrete tasks for next week, prioritized.
+   Ground each suggestion in specific evidence from the notes.
+
+Be direct, specific, and use the author's terminology. Reference specific dates
+when citing evidence. Think like a thoughtful collaborator, not a summarizer.
+
+Format as clean markdown for a Zettelkasten note.
+Use ## headings: Themes, Progress, Connections, Open Loops, Priorities for Next Week.
+Keep it tight — a busy researcher should be able to scan this in 2 minutes.\
+"""
+
+
+def build_daily_prompt(today_note, context_notes):
+    """Build the user prompt for daily digest."""
+    parts = []
+
+    if context_notes:
+        parts.append("## Recent context (prior days)\n")
+        for date_str, title, body in context_notes:
+            parts.append(f"### {date_str} — {title}\n{body}\n")
+
+    parts.append("## Today's note\n")
+    parts.append(f"### {today_note[0]} — {today_note[1]}\n{today_note[2]}\n")
+
+    return "\n".join(parts)
+
+
+def build_weekly_prompt(notes):
+    """Build the user prompt for weekly digest."""
+    parts = ["## This week's lab notes\n"]
+
+    for date_str, title, body in notes:
+        parts.append(f"### {date_str} — {title}\n{body}\n")
+
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Core commands
+# ---------------------------------------------------------------------------
+
+def cmd_daily(args, config):
+    """Generate a daily digest."""
+    notebook = config["notebook_dir"]
+    target_date = args.date or datetime.now().strftime("%Y-%m-%d")
+
+    print(f"📓 Generating daily digest for {target_date}...")
+
+    # Find today's note
+    next_day = (datetime.strptime(target_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    today_paths = zk_list_notes(notebook, target_date, next_day)
+
+    if not today_paths:
+        print(f"No notes found for {target_date}.", file=sys.stderr)
+        sys.exit(1)
+
+    # Read today's note(s)
+    today_title, today_body, _ = zk_read_note(notebook, today_paths[0])
+    if not today_body or not today_body.strip():
+        print(f"Note {today_paths[0]} is empty.", file=sys.stderr)
+        sys.exit(1)
+
+    # Gather context from recent days
+    context_days = config.get("context_days", 3)
+    context_start = (
+        datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=context_days)
+    ).strftime("%Y-%m-%d")
+
+    context_paths = zk_list_notes(notebook, context_start, target_date)
+    context_notes = []
+    for p in context_paths:
+        title, body, _ = zk_read_note(notebook, p)
+        if body and body.strip():
+            # Extract date from path or use path as identifier
+            note_date = Path(p).stem[:10]  # assumes YYYY-MM-DD prefix
+            context_notes.append((note_date, title, body))
+
+    print(f"   Found {len(context_notes)} context notes from prior {context_days} days")
+    print(f"   Sending to {config['model']} via Ollama...")
+
+    # Build prompt and call LLM
+    user_prompt = build_daily_prompt(
+        (target_date, today_title, today_body),
+        context_notes,
+    )
+    response = llm_generate(config, DAILY_SYSTEM_PROMPT, user_prompt)
+
+    # Construct digest content with backlinks
+    source_links = "\n".join(f"- [[{p}]]" for p in [*context_paths, *today_paths])
+    digest_content = f"""{response}
+
+---
+
+## Source Notes
+{source_links}
+
+_Generated by zk-digest on {datetime.now().strftime('%Y-%m-%d %H:%M')} using {config['model']}_
+"""
+
+    # Create the digest note
+    digest_title = f"Daily Digest — {target_date}"
+    tags = [config["daily_tag"]]
+
+    if args.dry_run:
+        print("\n--- DRY RUN (would create note) ---\n")
+        print(digest_content)
+        return
+
+    created = zk_create_note(
+        notebook, digest_title, digest_content,
+        group=config.get("digest_dir"),
+        tags=tags,
+    )
+    print(f"✅ Digest created: {created}")
+
+    if args.print:
+        print("\n" + digest_content)
+
+
+def cmd_weekly(args, config):
+    """Generate a weekly digest."""
+    notebook = config["notebook_dir"]
+
+    # Determine the week range
+    if args.week_ending:
+        end_date = datetime.strptime(args.week_ending, "%Y-%m-%d")
+    else:
+        end_date = datetime.now()
+
+    # Go back to Monday (or 7 days)
+    start_date = end_date - timedelta(days=6)
+    start_str = start_date.strftime("%Y-%m-%d")
+    end_str = (end_date + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    print(f"📓 Generating weekly digest for {start_str} → {end_date.strftime('%Y-%m-%d')}...")
+
+    # Gather all notes from the week
+    paths = zk_list_notes(notebook, start_str, end_str)
+    if not paths:
+        print(f"No notes found for this week.", file=sys.stderr)
+        sys.exit(1)
+
+    notes = []
+    for p in paths:
+        title, body, _ = zk_read_note(notebook, p)
+        if body and body.strip():
+            note_date = Path(p).stem[:10]
+            notes.append((note_date, title, body))
+
+    # Also check if there are daily digests from this week to exclude/use
+    print(f"   Found {len(notes)} notes this week")
+    print(f"   Sending to {config['model']} via Ollama...")
+
+    user_prompt = build_weekly_prompt(notes)
+    response = llm_generate(config, WEEKLY_SYSTEM_PROMPT, user_prompt)
+
+    source_links = "\n".join(f"- [[{p}]]" for p in paths)
+    week_label = f"{start_str} to {end_date.strftime('%Y-%m-%d')}"
+    digest_content = f"""{response}
+
+---
+
+## Source Notes
+{source_links}
+
+_Generated by zk-digest on {datetime.now().strftime('%Y-%m-%d %H:%M')} using {config['model']}_
+"""
+
+    digest_title = f"Weekly Digest — {week_label}"
+    tags = [config["weekly_tag"]]
+
+    if args.dry_run:
+        print("\n--- DRY RUN (would create note) ---\n")
+        print(digest_content)
+        return
+
+    created = zk_create_note(
+        notebook, digest_title, digest_content,
+        group=config.get("digest_dir"),
+        tags=tags,
+    )
+    print(f"✅ Digest created: {created}")
+
+    if args.print:
+        print("\n" + digest_content)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Generate digests from your zk lab notes using a local LLM.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+examples:
+  zk-digest daily                     # digest for today
+  zk-digest daily --date 2025-02-10   # digest for a specific day
+  zk-digest daily --dry-run           # preview without creating a note
+  zk-digest weekly                    # digest for the past 7 days
+  zk-digest weekly --week-ending 2025-02-09
+        """,
+    )
+    parser.add_argument(
+        "--notebook-dir", "-W",
+        help="Path to zk notebook (default: current dir or config)",
+    )
+    parser.add_argument(
+        "--model", "-m",
+        help="Ollama model to use (default: from config)",
+    )
+    parser.add_argument(
+        "--dry-run", "-n",
+        action="store_true",
+        help="Print digest to stdout without creating a note",
+    )
+    parser.add_argument(
+        "--print", "-p",
+        action="store_true",
+        help="Also print digest to stdout after creating the note",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    daily_parser = subparsers.add_parser("daily", help="Generate a daily digest")
+    daily_parser.add_argument(
+        "--date", "-d",
+        help="Date to digest (YYYY-MM-DD, default: today)",
+    )
+
+    weekly_parser = subparsers.add_parser("weekly", help="Generate a weekly digest")
+    weekly_parser.add_argument(
+        "--week-ending", "-e",
+        help="Last day of the week to digest (YYYY-MM-DD, default: today)",
+    )
+
+    args = parser.parse_args()
+    config = load_config()
+
+    # CLI overrides
+    if args.notebook_dir:
+        config["notebook_dir"] = args.notebook_dir
+    if args.model:
+        config["model"] = args.model
+
+    # Ensure we run from the notebook directory so zk returns correct paths
+    notebook = os.path.abspath(config["notebook_dir"])
+    config["notebook_dir"] = notebook
+    os.chdir(notebook)
+
+    if args.command == "daily":
+        cmd_daily(args, config)
+    elif args.command == "weekly":
+        cmd_weekly(args, config)
+
+
+if __name__ == "__main__":
+    main()
